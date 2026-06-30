@@ -1,0 +1,430 @@
+# CNN2D_menu_servo.py  — VS Code
+# Inferência 1-época com CNN2D + acionamento de servo via serial (ESP32).
+# Eventos alinhados via MNE. Handshake serial robusto + detecção automática de EOL.
+# Requisitos:
+#   pip install numpy pandas scipy mne pyedflib pyserial
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+import os, re, warnings, time, csv
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import mne
+import serial, serial.tools.list_ports
+
+# ===================== CONFIG =====================
+EDF_DIR   = r"C:/TCC/Codigos/EEGMNE"            # ajuste
+OUT_DIR   = r"C:/TCC/Codigos/EEGMNE_out_TCC"    # ajuste
+MODEL_DIR = os.path.join(OUT_DIR, "models")
+MODEL_CANDIDATES = [
+    os.path.join(MODEL_DIR, "cnn2d_both.pt"),
+    os.path.join(MODEL_DIR, "cnn2d.pt"),
+]
+
+FS_TARGET = 128.0
+NOTCH_HZ  = 60.0
+BANDPASS  = (0.5, 35.0)
+TMIN, TMAX = -1.0, 4.0
+BASELINE = (None, 0.0)
+DETREND  = 1
+REJECT_BY_ANN = True
+APPLY_CAR = True
+
+SELECT_EEG_CHANNELS = ["C3","C4","Cz"]
+CLASS_ORDER = ["rest","left","right"]     # 0,1,2
+EVENT_ID    = {"T0":3,"T1":1,"T2":2}
+LABEL_FROM_DESC = {"T0":0, "T1":1, "T2":2}
+EXPECT_T    = 641
+
+# Serial
+SERIAL_BAUDRATE = 115200
+SERIAL_PORT     = ""          # "COM3" ou vazio para escolher
+MIN_PROB        = 0.5
+SERVO_HOLD_MS   = 800
+CENTER_AFTER    = False
+# ==================================================
+
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+mne.set_log_level("ERROR")
+os.makedirs(OUT_DIR, exist_ok=True)
+
+# ---------------- Modelo ------------------
+class StandardCNN2D(nn.Module):
+    def __init__(self, n_chans, n_classes, input_window_samples):
+        super().__init__()
+        self._reshape = lambda x: x.unsqueeze(1)
+        self.block = nn.Sequential(
+            nn.Conv2d(1, 16, (1, 15), padding=(0,7), bias=False),
+            nn.BatchNorm2d(16), nn.ReLU(),
+            nn.Conv2d(16, 32, (n_chans, 1), bias=False),
+            nn.BatchNorm2d(32), nn.ReLU(),
+            nn.MaxPool2d((1,4)),
+            nn.Conv2d(32, 64, (1, 15), padding=(0,7), bias=False),
+            nn.BatchNorm2d(64), nn.ReLU(),
+        )
+        out_w = max(1, input_window_samples // 16)
+        self.tail_pool = nn.AdaptiveAvgPool2d((1, out_w))
+        with torch.no_grad():
+            dummy = torch.zeros(2, n_chans, input_window_samples)
+            out = self.tail_pool(self.block(self._reshape(dummy)))
+            n_flat = out.shape[1]*out.shape[2]*out.shape[3]
+        self.cls = nn.Sequential(nn.Dropout(0.5), nn.Linear(n_flat, n_classes))
+    def forward(self, x):
+        x = self.block(self._reshape(x))
+        x = self.tail_pool(x)
+        return self.cls(torch.flatten(x, 1))
+
+def load_cnn2d(candidates, n_chans, n_classes, input_window_samples):
+    last_err = None
+    for p in candidates:
+        if not os.path.exists(p): continue
+        try:
+            m = torch.jit.load(p, map_location="cpu"); m.eval()
+            print(f"TorchScript carregado: {os.path.basename(p)}"); return m, p
+        except Exception as e:
+            last_err = e
+        try:
+            blob = torch.load(p, map_location="cpu")
+            sd = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
+            m = StandardCNN2D(n_chans, n_classes, input_window_samples)
+            m.load_state_dict(sd, strict=True); m.eval()
+            print(f"state_dict carregado: {os.path.basename(p)}"); return m, p
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Falha ao carregar modelo. Último erro: {last_err}")
+
+# --------------- Pré-processo/épocas ---------------
+def _normalize_ch_name(ch: str) -> str:
+    s = ch.strip()
+    s = re.sub(r"^EEG\s+", "", s, flags=re.I)
+    s = re.sub(r"-(REF|LE|RE|A1|A2)$", "", s, flags=re.I)
+    s = re.sub(r"[\s._]", "", s)
+    up = s.upper()
+    return "Cz" if up=="CZ" else up
+
+def _strict_pick_c3c4cz(raw):
+    miss = [c for c in SELECT_EEG_CHANNELS if c not in raw.ch_names]
+    if miss: raise RuntimeError(f"Canais ausentes: {miss}")
+    return mne.pick_channels(raw.ch_names, include=SELECT_EEG_CHANNELS, ordered=True)
+
+def _clamp_annotations_inplace(raw: mne.io.BaseRaw):
+    keep=[]
+    for i,(o,d) in enumerate(zip(raw.annotations.onset, raw.annotations.duration)):
+        if (o < 0 and o+d <= 0) or (o >= raw.times[-1]): continue
+        keep.append(i)
+    if len(keep) != len(raw.annotations):
+        raw.set_annotations(raw.annotations[keep])
+
+def load_epochs_and_events(edf_path):
+    raw = mne.io.read_raw_edf(edf_path, preload=False, verbose=False)
+    mne.datasets.eegbci.standardize(raw)
+    raw.set_montage("standard_1005", on_missing="ignore")
+    raw.pick(mne.pick_types(raw.info, eeg=True, eog=False, stim=False, exclude="bads"))
+    raw.rename_channels({ch: _normalize_ch_name(ch) for ch in raw.ch_names})
+    raw.pick(_strict_pick_c3c4cz(raw))
+    raw.load_data()
+    _clamp_annotations_inplace(raw)
+
+    raw.notch_filter(NOTCH_HZ, picks="all", verbose=False)
+    raw.filter(BANDPASS[0], BANDPASS[1], picks="all",
+               fir_design="firwin", skip_by_annotation="edge", verbose=False)
+    if APPLY_CAR: raw.set_eeg_reference("average", verbose=False)
+    if raw.info["sfreq"] != FS_TARGET: raw.resample(FS_TARGET, npad="auto", verbose=False)
+
+    events, ev_id = mne.events_from_annotations(raw, event_id=EVENT_ID)
+    if len(events)==0: raise RuntimeError("Sem eventos T0/T1/T2.")
+
+    epochs = mne.Epochs(raw, events, event_id=EVENT_ID,
+                        tmin=TMIN, tmax=TMAX, baseline=BASELINE,
+                        detrend=DETREND, preload=True,
+                        reject_by_annotation=REJECT_BY_ANN, verbose=False)
+
+    X = epochs.get_data().astype("float32")     # (N,C,T)
+    fs = float(epochs.info["sfreq"])
+    if X.shape[1]!=3 or X.shape[2]!=EXPECT_T:
+        raise RuntimeError(f"Shape inesperado: {X.shape} (fs={fs})")
+
+    inv_ev = {v:k for k,v in ev_id.items()}     # 1->'T1'
+    e = epochs.events
+    desc = [inv_ev.get(int(c), str(int(c))) for c in e[:,2]]
+    label = [LABEL_FROM_DESC.get(d, -1) for d in desc]
+    class_name = [CLASS_ORDER[l] if l in (0,1,2) else "other" for l in label]
+    events_df = pd.DataFrame({
+        "epoch_idx": np.arange(len(e), dtype=int),
+        "sample": e[:,0].astype(int),
+        "code": e[:,2].astype(int),
+        "desc": desc,
+        "label": label,
+        "class_name": class_name,
+    })
+
+    return X, events_df, fs
+
+def compute_norm(X):
+    mu = X.mean(axis=(0,2), keepdims=True).astype("float32")
+    sd = X.std (axis=(0,2), keepdims=True).astype("float32"); sd[sd==0]=1.0
+    return mu, sd
+
+@torch.no_grad()
+def infer_one(model, x_ntc):
+    logits = model(torch.from_numpy(x_ntc))
+    p = torch.softmax(logits, dim=1).cpu().numpy()[0]
+    k = int(np.argmax(p))
+    return p, k
+
+# ========== INDEXAÇÃO RECURSIVA ==========
+EDF_NAME_RE = re.compile(r"(S\d{3})R(\d{2})\.[eE][dD][fF]$")
+
+def build_index(edf_dir: str):
+    ds = {}
+    for root, _, files in os.walk(edf_dir):
+        for f in files:
+            m = EDF_NAME_RE.search(f)
+            if not m: continue
+            subj = m.group(1)          # S001
+            run  = int(m.group(2))     # 3
+            path = os.path.normpath(os.path.join(root, f))
+            ds.setdefault(subj, {})[run] = path
+    ds = {k: dict(sorted(v.items())) for k, v in sorted(ds.items())}
+    return ds
+
+# ---------------- Serial helpers --------------------
+EOL_TRY = ["CRLF", "LF", "CR", "NONE"]
+
+def _eol_bytes(mode: str) -> bytes:
+    m = mode.upper()
+    if m == "CRLF": return b"\r\n"
+    if m == "CR":   return b"\r"
+    if m == "NONE": return b""
+    return b"\n"  # LF
+
+def list_serial_ports():
+    return list(serial.tools.list_ports.comports())
+
+def choose_serial_port(preset=""):
+    if preset: return preset
+    ports = list_serial_ports()
+    if not ports: raise RuntimeError("Nenhuma porta serial encontrada.")
+    print("Portas:")
+    for i,p in enumerate(ports): print(f"[{i}] {p.device} ({p.description})")
+    sel = input("Índice da porta (Enter=0): ").strip()
+    idx = int(sel) if sel else 0
+    if not (0 <= idx < len(ports)): raise RuntimeError("Índice inválido.")
+    return ports[idx].device
+
+def open_serial(port, baud):
+    ser = serial.Serial(port, baud, timeout=0.6, write_timeout=0.6)
+    try:
+        ser.setDTR(False); ser.setRTS(False); time.sleep(0.2)
+        ser.setDTR(True);  ser.setRTS(True)
+    except Exception:
+        pass
+    ser.reset_input_buffer(); ser.reset_output_buffer()
+    time.sleep(1.8)  # boot/reset ESP32
+    return ser
+
+def _read_lines(ser, dur=1.0):
+    t0 = time.time(); out=[]
+    while time.time() - t0 < dur:
+        try:
+            line = ser.readline()
+            if not line: continue
+            s = line.decode(errors="ignore").strip()
+            if s: out.append(s)
+        except Exception:
+            break
+    return out
+
+def try_handshake(ser):
+    rx = _read_lines(ser, 1.0)
+    if any("READY" in ln for ln in rx):
+        print("SERIAL RX:", " | ".join(rx))
+        return "LF"
+    for eol in EOL_TRY:
+        ser.reset_input_buffer(); ser.reset_output_buffer()
+        ser.write(b"P" + _eol_bytes(eol)); ser.flush()
+        time.sleep(0.15)
+        rx = _read_lines(ser, 0.6)
+        if rx: print("SERIAL RX:", " | ".join(rx))
+        if any(("PONG" in ln or "READY" in ln) for ln in rx):
+            print(f"EOL detectado: {eol}")
+            return eol
+    return None
+
+def send_token_and_wait(ser, token, eol_mode, wait_ms=120):
+    ser.write(token + _eol_bytes(eol_mode)); ser.flush()
+    time.sleep(wait_ms/1000.0)
+    rx = _read_lines(ser, 0.6)
+    if rx: print("SERIAL RX:", " | ".join(rx))
+    ok = any(("angle=" in ln or "step=" in ln) for ln in rx)
+    print(f"SERIAL TX: {token.decode(errors='ignore')}  -> ok={ok}")
+    return ok
+
+def class_to_token(p_vec, thr=0.7):
+    i_rest, i_left, i_right = 0, 1, 2
+    if p_vec[i_left]  >= thr: return b"L",  "left"
+    if p_vec[i_right] >= thr: return b"R", "right"
+    if p_vec[i_rest]  >= thr: return b"C","rest"
+    return b"C", "rest"
+
+# --------------- MENU -------------------------
+def main():
+    # modelo
+    model, model_path = load_cnn2d(MODEL_CANDIDATES,
+                                   n_chans=len(SELECT_EEG_CHANNELS),
+                                   n_classes=len(CLASS_ORDER),
+                                   input_window_samples=EXPECT_T)
+    with torch.no_grad():
+        _ = model(torch.zeros(2, len(SELECT_EEG_CHANNELS), EXPECT_T))
+    print(f"Modelo: {os.path.basename(model_path)} | OK")
+
+    # serial
+    port = choose_serial_port(SERIAL_PORT)
+    print(f"Serial: {port} @ {SERIAL_BAUDRATE}")
+    ser = open_serial(port, SERIAL_BAUDRATE)
+    eol_mode = try_handshake(ser) or "LF"
+    # configura passo + centraliza
+    ser.write(b"3" + _eol_bytes(eol_mode)); ser.flush(); time.sleep(0.12)
+    ser.write(b"C" + _eol_bytes(eol_mode)); ser.flush(); time.sleep(0.12)
+    _ = _read_lines(ser, 0.5)
+
+    try:
+        while True:
+            print("\n=== MENU ===")
+            print("1) Escolher sujeito (Sxxx), repetição (Rxx), classe e índice da classe")
+            print("2) Listar sujeitos e runs")
+            print("3) Trocar porta serial")
+            print("4) Sair")
+            print("5) Teste serial (enviar L/R/C)")
+            op = input("Opção: ").strip()
+
+            if op == "4":
+                print("Encerrando.")
+                break
+
+            elif op == "5":
+                what = input("Envie [L|R|C] (Enter=C): ").strip().upper() or "C"
+                tok = b"C" if what=="C" else b"L" if what=="L" else b"R"
+                ok = send_token_and_wait(ser, tok, eol_mode, 150)
+                if not ok:
+                    print("Sem ACK. Trocando EOL e tentando novamente...")
+                    for alt in EOL_TRY:
+                        ok = send_token_and_wait(ser, tok, alt, 150)
+                        if ok:
+                            eol_mode = alt
+                            print(f"EOL atualizado para {eol_mode}.")
+                            break
+                continue
+
+            elif op == "2":
+                DS_IDX = build_index(EDF_DIR)
+                if not DS_IDX:
+                    print(f"Nenhum EDF em {EDF_DIR}."); continue
+                print("Sujeitos:", " ".join(DS_IDX.keys()))
+                for s, runs in DS_IDX.items():
+                    print(f"  {s}: runs {', '.join([f'R{r:02d}' for r in runs.keys()])}")
+                continue
+
+            elif op == "3":
+                try: ser.close()
+                except Exception: pass
+                port = choose_serial_port("")
+                print(f"Serial: {port} @ {SERIAL_BAUDRATE}")
+                ser = open_serial(port, SERIAL_BAUDRATE)
+                eol_mode = try_handshake(ser) or "LF"
+                ser.write(b"3" + _eol_bytes(eol_mode)); ser.flush(); time.sleep(0.12)
+                ser.write(b"C" + _eol_bytes(eol_mode)); ser.flush(); time.sleep(0.12)
+                _ = _read_lines(ser, 0.5)
+                continue
+
+            elif op == "1":
+                DS_IDX = build_index(EDF_DIR)
+                if not DS_IDX:
+                    print(f"Nenhum EDF em {EDF_DIR}."); continue
+
+                subj_in = input("Sujeito (ex.: S001 ou 1): ").strip().upper()
+                if subj_in.startswith("S"):
+                    subj = subj_in
+                else:
+                    try: subj = f"S{int(subj_in):03d}"
+                    except Exception:
+                        print("Entrada de sujeito inválida."); continue
+
+                if subj not in DS_IDX:
+                    print(f"{subj} não encontrado."); continue
+
+                runs = DS_IDX[subj]
+                print("Runs:", " ".join([f"R{r:02d}" for r in runs.keys()]))
+                try: rsel = int(input("Repetição (apenas número, ex.: 04): ").strip())
+                except Exception:
+                    print("Entrada inválida."); continue
+                if rsel not in runs:
+                    print("Run inexistente."); continue
+
+                edf_path = runs[rsel]
+                print(f"Selecionado: {subj} R{rsel:02d} -> {edf_path}")
+
+                try:
+                    X_all, evdf, fs = load_epochs_and_events(edf_path)
+                except Exception as e:
+                    print(f"Falha ao carregar: {e}"); continue
+
+                cnt = evdf.groupby("class_name")["epoch_idx"].count().to_dict()
+                for cname in CLASS_ORDER: cnt.setdefault(cname, 0)
+                print("Distribuição (MNE):", cnt)
+
+                cname = input("Classe [rest|left|right]: ").strip().lower()
+                if cname not in CLASS_ORDER:
+                    print("Classe inválida."); continue
+
+                ev_local = evdf[evdf["class_name"]==cname].reset_index(drop=True)
+                if ev_local.empty:
+                    print("Sem épocas para esta classe."); continue
+
+                print(f"Índices locais para {cname}: 0..{len(ev_local)-1} (total={len(ev_local)})")
+                try: i_local = int(input("Índice local: ").strip())
+                except Exception:
+                    print("Entrada inválida."); continue
+                if not (0 <= i_local < len(ev_local)):
+                    print("Índice fora do intervalo."); continue
+
+                gidx = int(ev_local.loc[i_local, "epoch_idx"])
+                desc = evdf.loc[gidx, "desc"]
+                print(f"MNE -> epoch={gidx} desc={desc}")
+
+                mu, sd = compute_norm(X_all)
+                x = ((X_all[gidx:gidx+1] - mu) / sd).astype("float32")  # (1,C,T)
+
+                p, pred = infer_one(model, x)
+                token, pname = class_to_token(p, thr=MIN_PROB)
+                print(f"Probs: rest={p[0]:.3f} left={p[1]:.3f} right={p[2]:.3f} | decisão={pname}")
+
+                ok = send_token_and_wait(ser, token, eol_mode, 150)
+                time.sleep(SERVO_HOLD_MS/1000.0)
+                if CENTER_AFTER and token in (b"L", b"R"):
+                    send_token_and_wait(ser, b"C", eol_mode, 120)
+
+                csv_path = os.path.join(OUT_DIR, f"menu_log_{subj}_R{rsel:02d}.csv")
+                write_header = not os.path.exists(csv_path)
+                with open(csv_path, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if write_header:
+                        w.writerow(["subj","run","class_req","epoch_global","mne_desc",
+                                    "p_rest","p_left","p_right","decision","serial_ack"])
+                    w.writerow([subj, f"R{rsel:02d}", cname, gidx, desc,
+                                f"{p[0]:.6f}", f"{p[1]:.6f}", f"{p[2]:.6f}", pname, int(ok)])
+
+                print("Ação concluída. Retornando ao menu.")
+                continue
+
+            else:
+                print("Opção inválida.")
+                continue
+
+    finally:
+        try: ser.close()
+        except Exception: pass
+
+if __name__ == "__main__":
+    main()
