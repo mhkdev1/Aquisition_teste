@@ -8,3 +8,4 @@ __pycache__/
 # Jupyter checkpoints
 .ipynb_checkpoints/
 \n# Ignore large EEG data output file\nEEGMNE_out_TCC/pt/eegbci_left_right_rest_both.dat
+\n# Ignore all .dat files\n*.dat
