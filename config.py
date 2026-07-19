@@ -84,7 +84,7 @@ CLASSES = {
 # Quantas execuções (trials) de CADA classe por run.
 # Total de trials por run = REPETITIONS_PER_CLASS * len(CLASSES).
 # Ex.: 10 -> 30 trials por run (10 direita, 10 esquerda, 10 descanso).
-REPETITIONS_PER_CLASS = 3
+REPETITIONS_PER_CLASS = 10
 
 # Quantos runs (sessões completas) executar em sequência.
 NUM_RUNS = 1
@@ -149,7 +149,7 @@ OUTPUT_DIR = "recordings"  # pasta raiz onde os CSVs são salvos
 MODELS_DIR = "EEGMNE_out_TCC/models"
 MODEL_NAME = "CNN2D"   # único modelo usado
 MODEL_FILES = {
-    "CNN2D": "cnn2d_both.pt",
+    "CNN2D": "cnn2d_trained.pt",
 }
 
 # Cadeia de pré-processamento da IA (idêntica ao TCC).
@@ -182,7 +182,7 @@ EDF_RUNS     = [4, 8, 12]              # runs de imagética de mão (T1=left, T2
 TRAIN_SUBJECTS = list(range(1, 21))        # 20 sujeitos (~1800 épocas)
 TRAIN_RUNS     = [3, 4, 7, 8, 11, 12]      # mesmos runs do TCC (mão dir/esq + descanso)
 TRAIN_INCLUDE_CSV = True                   # inclui suas janelas de recordings/
-TRAIN_FROM_CHECKPOINT = False              # True = continua do cnn2d_both.pt; False = do zero
+TRAIN_FROM_CHECKPOINT = True               # True = continua do cnn2d_both.pt; False = do zero
 
 TRAIN_EPOCHS    = 20
 TRAIN_BATCH     = 64
@@ -201,4 +201,19 @@ AUG_SCALE_RANGE      = (0.9, 1.1)  # escala de amplitude aleatória por trial
 AUG_SHIFT_MAX        = 16          # deslocamento temporal máx. em amostras (@128 Hz ~125 ms)
 # Repete suas janelas CSV no treino (1 = não repete). Útil porque são minoria;
 # com augmentation cada cópia fica diferente.
-TRAIN_CSV_OVERSAMPLE = 1
+TRAIN_CSV_OVERSAMPLE = 8
+
+
+# =====================================================================
+# 10) SERVO / SERIAL (ESP32)  — usado por servo.py
+# =====================================================================
+# Porta serial do ESP32 que aciona o servo.
+#   "" -> lista as portas e pergunta qual usar ao iniciar
+SERVO_PORT         = ""
+SERVO_BAUDRATE     = 115200
+# Probabilidade mínima para acionar L/R; abaixo disso centraliza (rest).
+SERVO_MIN_PROB     = 0.5
+# Tempo (ms) que o servo segura a posição após o comando.
+SERVO_HOLD_MS      = 800
+# Recentralizar automaticamente depois de um comando L/R.
+SERVO_CENTER_AFTER = False

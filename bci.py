@@ -108,13 +108,25 @@ def _filter_chain(raw):
         raw.resample(cfg.AI_FS, npad="auto", verbose=False)
 
 
-def zscore_per_channel(X):
-    """z-score por canal. X (n,C,T): estatística global no lote (= treino)."""
+def compute_norm(X):
+    """Estatística z-score por canal do lote. Aceita (C,T) ou (n,C,T) -> (mu, sd) (1,C,1)."""
     if X.ndim == 2:
         X = X[None]
-    mu = X.mean(axis=(0, 2), keepdims=True)
-    sd = X.std(axis=(0, 2), keepdims=True)
-    return ((X - mu) / (sd + 1e-8)).astype(np.float32)
+    mu = X.mean(axis=(0, 2), keepdims=True).astype(np.float32)
+    sd = (X.std(axis=(0, 2), keepdims=True) + 1e-8).astype(np.float32)
+    return mu, sd
+
+
+def apply_norm(X, mu, sd):
+    """Aplica z-score por canal com a estatística dada. Aceita (C,T) ou (n,C,T)."""
+    if X.ndim == 2:
+        X = X[None]
+    return ((X - mu) / sd).astype(np.float32)
+
+
+def zscore_per_channel(X):
+    """z-score usando a estatística do próprio lote (fallback p/ checkpoints antigos)."""
+    return apply_norm(X, *compute_norm(X))
 
 
 def fit_length(x, target):
@@ -201,7 +213,15 @@ def load_model(name):
     model = NAME2CLASS[ck["model_name"]](ck["n_chans"], ck["n_classes"], ck["input_window_samples"])
     model.load_state_dict(ck["state_dict"])
     model.eval()
+    model.norm = (ck.get("norm_mu"), ck.get("norm_sd"))   # None em checkpoints antigos
     return model, int(ck["input_window_samples"])
+
+
+def normalize(model, X):
+    """Normaliza X para o modelo: usa a estatística salva no checkpoint (mesma escala do
+    treino); se não houver (checkpoints antigos), cai no z-score do próprio lote."""
+    mu, sd = getattr(model, "norm", (None, None))
+    return apply_norm(X, mu, sd) if mu is not None else zscore_per_channel(X)
 
 
 def predict(model, X):
@@ -271,7 +291,7 @@ def cmd_classify(args):
             print(f"  {os.path.basename(f)}: {len(y)} épocas")
         if not allX:
             sys.exit("Nenhuma época válida nos EDF.")
-        X = zscore_per_channel(np.concatenate(allX))
+        X = normalize(model, np.concatenate(allX))
         y = np.concatenate(ally)
         pred, _ = predict(model, X)
         acc = float((pred == y).mean())
@@ -286,7 +306,7 @@ def cmd_classify(args):
         correct = total = 0
         for f in files:
             x = load_window_csv(f, T)
-            X = zscore_per_channel(x)
+            X = normalize(model, x)
             pred, prob = predict(model, X)
             p = int(pred[0])
             probs = ", ".join(f"{labels[i]}={prob[0, i]:.2f}" for i in sorted(labels))
@@ -383,7 +403,7 @@ def _build_dataset(T):
     X = np.concatenate(Xs).astype(np.float32)
     y = np.concatenate(ys).astype(np.int64)
     origin = np.concatenate(origins).astype(np.int64)
-    return zscore_per_channel(X), y, origin, (T or X.shape[2])
+    return X, y, origin, (T or X.shape[2])   # cru; normalização é feita no cmd_train
 
 
 def _augment(x):
@@ -414,6 +434,11 @@ def cmd_train(_args):
           f"{ {cfg.AI_LABELS[i]: int(counts[i]) for i in range(len(counts))} } | T={T}")
 
     tr, va = _stratified_split(y, cfg.TRAIN_VAL_SPLIT, cfg.TRAIN_SEED)
+
+    # normalização: estatística calculada SÓ no treino e aplicada a tudo (treino, val e
+    # futura inferência usam a MESMA escala). É salva no checkpoint p/ o inferir/servo.
+    mu, sd = compute_norm(X[tr])
+    X = apply_norm(X, mu, sd)
 
     # oversample das janelas CSV (minoria) — só no treino
     if cfg.TRAIN_CSV_OVERSAMPLE > 1:
@@ -472,10 +497,11 @@ def cmd_train(_args):
             best_acc = acc
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
 
-    os.makedirs(os.path.dirname(cfg.TRAIN_OUT), exist_ok=True)
+    os.makedirs(os.path.dirname(cfg.TRAIN_OUT) or ".", exist_ok=True)
     torch.save({"state_dict": best_state, "model_name": "CNN2D",
                 "n_chans": len(cfg.AI_CHANNELS), "n_classes": len(cfg.AI_LABELS),
-                "input_window_samples": T}, cfg.TRAIN_OUT)
+                "input_window_samples": T,
+                "norm_mu": mu, "norm_sd": sd}, cfg.TRAIN_OUT)
     print("-" * 64)
     print(f"Melhor val_acc: {best_acc*100:.1f}% | modelo salvo em: {cfg.TRAIN_OUT}")
     print("Para classificar com ele, em config.py defina:")
@@ -671,7 +697,7 @@ def save_window(path, processed, n_samples, code, ts_data):
         w.writerow(["sample_index", "timestamp_brainflow", "label"] + [f"{n}_uV" for n in names])
         for i in range(n_samples):
             w.writerow([i, ts_data[i] if ts_data is not None else "", code]
-                       + [processed[n][i] for n in names])
+                       + [f"{processed[n][i]:.1f}" for n in names])
 
 
 def cmd_capture(_args):
